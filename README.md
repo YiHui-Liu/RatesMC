@@ -37,9 +37,10 @@ Subsequent updates to the method are documented in:
 # Prerequisites
 
   * GSL - Gnu Scientific Library
-  * c++ compiler
-  * cmake
-  * (openmp - not used at present)
+  * C++14 compiler
+  * cmake (>= 3.10 only when building with OpenMP)
+  * (optional) OpenMP - a C++ compiler and runtime with OpenMP support;
+    the default build is serial
 
 # Installation Instructions
 
@@ -49,10 +50,10 @@ Subsequent updates to the method are documented in:
    `cd RatesMC`  
    `mkdir build`  
    `cd build`
-3. Compile the code  
+3. Compile the code (serial build, the default)\
    `cmake ..`  
-   `make`
-   
+   `make -j`
+
 The code should now be ready to run with  
 `./RatesMC`
 
@@ -60,7 +61,34 @@ Update at any time with
     `git pull`  
     `cd build`  
     `cmake ..`  
-    `make`
+    `make -j`
+
+## OpenMP build (optional)
+
+The default build is serial and needs no OpenMP support. To build with
+OpenMP:
+
+```
+cmake -DRATESMC_ENABLE_OPENMP=ON ..
+make -j
+```
+
+This requires CMake >= 3.10 and an OpenMP-capable C++ compiler; if either is
+missing, CMake stops with an error. Even in an OpenMP build the program runs
+with a single thread unless `OMP_NUM_THREADS` asks for more, e.g.
+
+```
+OMP_NUM_THREADS=8 ./RatesMC
+```
+
+Defaults when the environment does not ask otherwise: `OMP_NUM_THREADS` unset
+-> 1 thread, `OMP_DYNAMIC` unset -> dynamic teams off, `OMP_SCHEDULE` unset ->
+`dynamic,16`. Variables that are set are left to the OpenMP runtime. OpenMP
+only distributes samples within wide-resonance and two-resonance interference
+batches. Sampling, temperatures, non-resonant rates, and output stay serial.
+With the same binary, input, and seed, changing the team size and schedule
+should change the runtime, not the rates. `RatesMC.log` records build and
+runtime settings, actual team sizes, and integration diagnostics.
 
 # Running the code
 
@@ -70,7 +98,12 @@ several output files. Some of these are then used by the analysis
 scripts below:
 
 * **RatesMC.log**  
-  The log file. *Check this for errors*
+  The log file. *Check this for errors*. Records the random seed actually
+  used and, in an OpenMP build, the thread/schedule settings and the team
+  size used for each sample batch
+* **RatesMC.status**\
+  Run status: `RUNNING`, `SUCCESS` or `FAILED`. Only a `SUCCESS` run may be
+  analyzed (see "Run status and batch processing" below)
 * **RatesMC.out**  
   The simplified reaction rate output file containing all essential
   rate information
@@ -92,6 +125,51 @@ scripts below:
   All samples of the input parameters
 * **RatesMC.PT**  
   Porter-Thomas samples. Use for diagnostics only
+
+# Random seeds
+
+The random seed is chosen in this order:
+
+1. `RATESMC_SEED`, if set.
+2. `GSL_RNG_SEED`, used when `RATESMC_SEED` is unset.
+3. Otherwise an entropy/time-derived seed is generated automatically.
+
+Both variables must contain a complete unsigned long decimal integer
+(`0`, `12345`, ...). A malformed value aborts the run; it never silently
+falls back to another source or to the automatic seed. The seed and generator
+actually used are written to `RatesMC.log` and to stdout:
+
+```
+Random seed: 12345 (source: RATESMC_SEED, RNG: mt19937)
+```
+
+Two runs produce the same results only with the same seed, the same
+`RatesMC.in` and the same `GSL_RNG_TYPE` (the GSL default generator is used
+when `GSL_RNG_TYPE` is unset). Copy the seed from the log whenever a result
+needs to be reproducible.
+
+# Run status and batch processing
+
+Every run publishes `RatesMC.status` in the working directory. It is a single
+line containing exactly one token:
+
+* `RUNNING` - published before any result file is opened or truncated. A run
+  that is interrupted or killed (including `SIGKILL`) stays `RUNNING`.
+* `SUCCESS` - published only after every main output stream has been closed
+  successfully.
+* `FAILED` - published when the run terminates with an error.
+
+The file is published atomically: a temporary file in the same directory is
+written, flushed and closed, then renamed over `RatesMC.status`. A missing
+file, `RUNNING` or `FAILED` means the results are incomplete.
+
+Batch processing (`analysis/runall.sh` and anything built on it) consumes a
+run only when **both** the `RatesMC` process exited with code 0 **and**
+`RatesMC.status` contains `SUCCESS`. Otherwise it stops with an error and
+does not run the analysis/plot scripts on that output. A zero exit code alone
+is not sufficient, and a `SUCCESS` left over from an earlier run is not
+reused: every run republishes `RUNNING` at startup. The status file is the
+only success marker for downstream analysis; do not analyze partial outputs.
 
 # New features
 * **Non-resonant Contributions**  
