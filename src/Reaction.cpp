@@ -464,10 +464,15 @@ double Reaction::calcNonResonant(double Temp, int j) {
 //----------------------------------------------------------------------
 // Calculate the non-resonant part of the reaction rate by integrating the
 // astrophysical s-factor
-// Ugly-ass hack
-Reaction *ReactionPtr;
+// GSL callbacks only receive their params pointer, so carry the owning
+// Reaction explicitly instead of relying on a mutable file-scope pointer.
+struct NonResonantParams {
+  Reaction *reaction;
+  double alpha[7];
+};
 double NonResonantIntegrandWrapper(double x, void *params) {
-  return ReactionPtr->NonResonantIntegrand(x, params);
+  NonResonantParams *p = static_cast<NonResonantParams *>(params);
+  return p->reaction->NonResonantIntegrand(x, p->alpha);
 }
 struct my_f_params {
   double mue;
@@ -476,11 +481,12 @@ struct my_f_params {
   int writeIntegrand;
   gsl_spline *Sspline;
   gsl_interp_accel *facc;
+  Reaction *reaction;
 };
 double NonResonantTabulatedWrapper(double x, void *params) {
-  return ReactionPtr->NonResonantTabulatedIntegrand(x, params);
+  my_f_params *p = static_cast<my_f_params *>(params);
+  return p->reaction->NonResonantTabulatedIntegrand(x, params);
 }
-// end ugly-ass hack
 double Reaction::calcNonResonantIntegrated(double Temp, int j) {
 
   // std::cout << Temp << " " << j << "\n";
@@ -499,15 +505,16 @@ double Reaction::calcNonResonantIntegrated(double Temp, int j) {
   // Define integration limits
   // double x = E_min, x1 = E_max;
 
-  // The array that needs to be passed to the integration function
-  double alpha[7];
-  alpha[0] = j; // The index of the non-resonant part
-  alpha[1] = mue;
-  alpha[2] = Temp;
-  alpha[3] = S[j] / 1000.0;
-  alpha[4] = Sp[j];
-  alpha[5] = Spp[j] * 1000.0;
-  alpha[6] = Z0 * Z1;
+  // The parameters passed to the integration function
+  NonResonantParams params;
+  params.reaction = this;
+  params.alpha[0] = j; // The index of the non-resonant part
+  params.alpha[1] = mue;
+  params.alpha[2] = Temp;
+  params.alpha[3] = S[j] / 1000.0;
+  params.alpha[4] = Sp[j];
+  params.alpha[5] = Spp[j] * 1000.0;
+  params.alpha[6] = Z0 * Z1;
   // alpha[1] = (int)writeIntegrand;
 
   // Turn off the error handler
@@ -518,7 +525,7 @@ double Reaction::calcNonResonantIntegrated(double Temp, int j) {
   // Can't use Integrand directly because GSL is shit
   F.function = &NonResonantIntegrandWrapper;
   //  F.function = &Integrand;
-  F.params = &alpha;
+  F.params = &params;
 
   int status = gsl_integration_qag(
       &F,      // Function to be integrated
@@ -688,7 +695,7 @@ double Reaction::calcNonResonantTabulated(double Temp, int j) {
 
     // The array that needs to be passed to the integration function
     struct my_f_params params = {
-        mue, Temp, (double)(Z0 * Z1), writeIntegrand, Sspline, acc};
+        mue, Temp, (double)(Z0 * Z1), writeIntegrand, Sspline, acc, this};
 
     // Turn off the error handler
     gsl_set_error_handler_off();
