@@ -6,6 +6,11 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 SET(CMAKE_CXX_FLAGS  "${CMAKE_CXX_FLAGS} -Wall")
 
 set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Optional OpenMP build. The default stays serial; with ON, CMake >= 3.10 and
+# an OpenMP-capable C++ compiler are required (see include/Parallel.h).
+option(RATESMC_ENABLE_OPENMP "Build RatesMC with OpenMP support (default: OFF)" OFF)
 
 file(GLOB CPP_FILES src/*.cpp)
 file(GLOB H_FILES include/*.h)
@@ -18,6 +23,21 @@ link_libraries(GSL::gsl)
 
 
 add_executable(RatesMC RatesMC.cpp ${SOURCE_FILES}) # be sure there's exactly one main() function in the source files
+
+## Optional OpenMP build (default OFF). ON requires CMake >= 3.10 and an
+## OpenMP-capable C++ compiler; the runtime stays serial unless
+## OMP_NUM_THREADS asks for more than one thread.
+if(RATESMC_ENABLE_OPENMP)
+  if(CMAKE_VERSION VERSION_LESS 3.10)
+    message(FATAL_ERROR
+      "RATESMC_ENABLE_OPENMP=ON requires CMake >= 3.10 (found ${CMAKE_VERSION})")
+  endif()
+  find_package(OpenMP REQUIRED COMPONENTS CXX)
+  target_link_libraries(RatesMC PRIVATE OpenMP::OpenMP_CXX)
+  message(STATUS "RatesMC: OpenMP enabled")
+else()
+  message(STATUS "RatesMC: OpenMP disabled (serial build)")
+endif()
 
 ## Copy the RatesMC.in file over if needed
 file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/RatesMC.in
