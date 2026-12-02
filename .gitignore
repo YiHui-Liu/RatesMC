@@ -36,3 +36,6 @@ deploy
 # RatesMC completion marker and atomic write temporary
 RatesMC.status
 RatesMC.status.tmp
+
+# Local validation scripts and fixtures
+/validation/
