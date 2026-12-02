@@ -138,6 +138,9 @@ inline bool fileExists(const std::string &name);
 
 // Setup the random number generator
 void setupRandom();
+// Validate an explicitly configured seed (RATESMC_SEED > GSL_RNG_SEED)
+// without drawing entropy; throws std::runtime_error when malformed.
+void validateRandomSeed();
 unsigned long int random_seed();
 
 // Count the number of numbers in a single line

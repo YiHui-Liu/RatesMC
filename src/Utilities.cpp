@@ -21,8 +21,10 @@
  */
 
 #include <algorithm> // std::sort
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <stdexcept>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -1789,6 +1791,51 @@ inline bool fileExists(const std::string &name) {
 }
 
 //----------------------------------------------------------------------
+// Random-seed environment handling
+//
+// A seed is accepted only as a complete decimal unsigned long: digits
+// only, no sign, whitespace, suffix or trailing characters, and within
+// the range of unsigned long.
+enum SeedEnvStatus { SEED_UNSET, SEED_VALID, SEED_INVALID };
+
+static SeedEnvStatus readSeedEnv(const char *name, unsigned long int &seed) {
+  const char *value = std::getenv(name);
+  if (value == NULL)
+    return SEED_UNSET;
+  if (*value == '\0')
+    return SEED_INVALID;
+  for (const char *p = value; *p != '\0'; ++p) {
+    if (*p < '0' || *p > '9')
+      return SEED_INVALID;
+  }
+  errno = 0;
+  char *end = NULL;
+  unsigned long int parsed = std::strtoul(value, &end, 10);
+  if (errno == ERANGE || end == value || *end != '\0')
+    return SEED_INVALID;
+  seed = parsed;
+  return SEED_VALID;
+}
+
+//----------------------------------------------------------------------
+// Validate an explicitly configured seed without drawing entropy.
+// Priority is RATESMC_SEED > GSL_RNG_SEED; when neither is set this is a
+// no-op. Throws std::runtime_error when the selected variable is malformed.
+void validateRandomSeed() {
+  unsigned long int seed = 0;
+  SeedEnvStatus status = readSeedEnv("RATESMC_SEED", seed);
+  if (status == SEED_INVALID)
+    throw std::runtime_error(
+        "RATESMC_SEED must be a complete unsigned long decimal integer");
+  if (status == SEED_VALID)
+    return;
+  status = readSeedEnv("GSL_RNG_SEED", seed);
+  if (status == SEED_INVALID)
+    throw std::runtime_error(
+        "GSL_RNG_SEED must be a complete unsigned long decimal integer");
+}
+
+//----------------------------------------------------------------------
 // Setup the random sampler
 void setupRandom() {
 
@@ -1798,11 +1845,40 @@ void setupRandom() {
      environment variable GSL_RNG_TYPE */
   gsl_rng_env_setup();
   T = gsl_rng_default;
+
+  // Choose the seed before allocating the generator, so a malformed
+  // explicit seed cannot leak it. Priority:
+  // RATESMC_SEED > GSL_RNG_SEED > entropy/time-derived seed.
+  unsigned long int seed = 0;
+  const char *seedSource = "auto";
+  SeedEnvStatus status = readSeedEnv("RATESMC_SEED", seed);
+  if (status == SEED_INVALID)
+    throw std::runtime_error(
+        "RATESMC_SEED must be a complete unsigned long decimal integer");
+  if (status == SEED_VALID) {
+    seedSource = "RATESMC_SEED";
+  } else {
+    status = readSeedEnv("GSL_RNG_SEED", seed);
+    if (status == SEED_INVALID)
+      throw std::runtime_error(
+          "GSL_RNG_SEED must be a complete unsigned long decimal integer");
+    if (status == SEED_VALID)
+      seedSource = "GSL_RNG_SEED";
+    else
+      seed = random_seed();
+  }
+
   r = gsl_rng_alloc(T);
-  // Get a seed from either /dev/random, or the clock
-  unsigned long int seed = random_seed();
   // Set the seed in the RNG
   gsl_rng_set(r, seed);
+
+  // Record the seed and generator actually used for reproducibility.
+  if (logfile.is_open()) {
+    logfile << "Random seed: " << seed << " (source: " << seedSource
+            << ", RNG: " << gsl_rng_name(r) << ")" << std::endl;
+  }
+  std::cout << "Random seed: " << seed << " (source: " << seedSource
+            << ", RNG: " << gsl_rng_name(r) << ")" << std::endl;
 }
 
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
