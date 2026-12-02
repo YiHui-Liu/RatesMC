@@ -32,6 +32,7 @@
 #include <iostream>
 #include <limits>
 #include <sstream>
+#include <utility>
 
 #include <gsl/gsl_errno.h>
 #include <gsl/gsl_integration.h>
@@ -68,11 +69,12 @@ Interference::Interference(Reaction &R, int i, int isign) : Reac(R) {
   IntfSign = isign;
 }
 
-Interference::~Interference() {}
+Interference::~Interference() = default;
+Interference::Interference(Interference &&) noexcept = default;
 
-void Interference::addResonance(Resonance *R, int index) {
-  //	std::cout << "Adding resonance to part " << index << "\n";
-  Res[index] = R;
+void Interference::addResonance(std::unique_ptr<Resonance> resonance,
+                                int index) {
+  Res[index] = std::move(resonance);
 }
 
 void Interference::makeSamples(std::vector<std::vector<double>> Ref_sample,

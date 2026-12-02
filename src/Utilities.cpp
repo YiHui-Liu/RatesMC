@@ -29,6 +29,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <vector>
 
@@ -48,6 +49,10 @@ double ElectronMass = 0.0005485799; // in AMU
 double AMU = 931.494102;            // AMU -> MeV
 double EMin;
 gsl_rng *r;
+
+namespace {
+std::unique_ptr<gsl_rng, decltype(&gsl_rng_free)> rng(nullptr, &gsl_rng_free);
+} // namespace
 
 std::ofstream logfile;
 std::ofstream integrandfile;
@@ -1868,7 +1873,11 @@ void setupRandom() {
       seed = random_seed();
   }
 
-  r = gsl_rng_alloc(T);
+  gsl_rng *generator = gsl_rng_alloc(T);
+  if (!generator)
+    throw std::bad_alloc();
+  rng.reset(generator);
+  r = rng.get();
   // Set the seed in the RNG
   gsl_rng_set(r, seed);
 

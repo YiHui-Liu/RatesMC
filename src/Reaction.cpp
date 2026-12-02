@@ -29,6 +29,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <math.h>
 #include <numeric>
 #include <stdio.h>
@@ -106,9 +107,7 @@ void Reaction::addResonance(
 void Reaction::addInterference(int i, int IntfSign) {
 
   // Make an interfering pair
-  Interference Intf(*this, i, IntfSign);
-
-  Interferences.push_back(Intf);
+  Interferences.emplace_back(*this, i, IntfSign);
 }
 //----------------------------------------------------------------------
 // Add a resonance to the interference term
@@ -124,13 +123,12 @@ void Reaction::addResonanceToInterference(
   double PT[3] = {PT1, PT2, PT3};
   double dPT[3] = {dPT1, dPT2, dPT3};
 
-  // Make a resonance
-  Resonance *Res =
-      new Resonance(*this, i, E_cm, dE_cm, 0.0, 0.0, Jr, G, dG, L, PT, dPT, Exf,
-                    true, bUpperLimit, false, false, index, 1.0);
-
-  // Add this resonance to the interference
-  Interferences[index].addResonance(Res, i);
+  // Make a resonance and hand ownership to the interference term
+  Interferences[index].addResonance(
+      std::make_unique<Resonance>(*this, i, E_cm, dE_cm, 0.0, 0.0, Jr, G, dG,
+                                  L, PT, dPT, Exf, true, bUpperLimit, false,
+                                  false, index, 1.0),
+      i);
 }
 
 //----------------------------------------------------------------------

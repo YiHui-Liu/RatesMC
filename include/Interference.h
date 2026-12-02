@@ -24,6 +24,7 @@
 #define _Interference_h_
 
 #include <iostream>
+#include <memory>
 #include <vector>
 
 class Reaction;
@@ -36,6 +37,7 @@ public:
   Interference(Reaction &R, int i, int IntfSign);
   // Destructor
   ~Interference();
+  Interference(Interference &&) noexcept;
 
   // Getters
   int getIndex() { return index; }
@@ -44,7 +46,7 @@ public:
   // Setters
   void setIndex(int i) { index = i; }
 
-  void addResonance(Resonance *Res, int index);
+  void addResonance(std::unique_ptr<Resonance> resonance, int index);
 
   // Make the MC samples
   void makeSamples(std::vector<std::vector<double>> Ref_sample, double, double,
@@ -86,31 +88,30 @@ private:
   Reaction &Reac;
 
   // Control and bookkeeping
-  bool ErrorFlag;
+  bool ErrorFlag = false;
 
-  // TODO Should just hold two resonances, not the rest of this junk
-  Resonance *Res[2];
+  std::unique_ptr<Resonance> Res[2];
 
   int IntfSign;
-  double mue;
+  double mue = 0.0;
 
   int index;
-  double M0, M1, M2;
-  int Z0, Z1, Z2;
-  double Jr[2], J0, J1;
-  double R;
-  double E_cm[2];
-  double G[2][3];
-  double Exf[2];
-  double NChannels[2];
-  int L[2][3];
+  double M0 = 0.0, M1 = 0.0, M2 = 0.0;
+  int Z0 = 0, Z1 = 0, Z2 = 0;
+  double Jr[2]{}, J0 = 0.0, J1 = 0.0;
+  double R = 0.0;
+  double E_cm[2]{};
+  double G[2][3]{};
+  double Exf[2]{};
+  double NChannels[2]{};
+  int L[2][3]{};
 
   std::vector<int> sign_sample;
 
   // The rate from this interfering pair
   // double classicalRate;
   std::vector<double> Rate_sample; // length is number of samples
-  double MeanRate, MedianRate, RateMu, RateSigma;
+  double MeanRate = 0.0, MedianRate = 0.0, RateMu = 0.0, RateSigma = 0.0;
 };
 
 // Junk to get GSL to play with classes

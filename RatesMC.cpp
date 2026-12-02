@@ -25,6 +25,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 
 // #include "omp.h"
 
@@ -80,10 +81,10 @@ int main(int argc, char **argv) {
   WelcomeScreen();
 
   // Make a reaction. This is where everything is held
-  Reaction *Reac = new Reaction();
+  auto Reac = std::make_unique<Reaction>();
 
   // Open the input file
-  int ret = ReadInputFile(ifilename, Reac);
+  int ret = ReadInputFile(ifilename, Reac.get());
 
   if (ret != 0) {
     std::cout << "ERROR: You should never see this message!\n";
@@ -91,7 +92,7 @@ int main(int argc, char **argv) {
   }
 
   // Make output file headers
-  writeOutputFileHeaders(Reac);
+  writeOutputFileHeaders(Reac.get());
   Reac->setupContribHeader();
 
   // Set up the random sampler
