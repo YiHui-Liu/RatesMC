@@ -29,11 +29,14 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <memory>
+#include <limits>
 #include <math.h>
+#include <memory>
+#include <stdexcept>
 #include <numeric>
 #include <stdio.h>
 
+#include <gsl/gsl_errno.h>
 #include <gsl/gsl_integration.h>
 #include <gsl/gsl_randist.h>
 #include <gsl/gsl_sf_exp.h>
@@ -408,14 +411,11 @@ double Reaction::calcNonResonant(double Temp, int j) {
 
   // Calculate the rate first and then sample at the end.
 
-  // Turn off the error handler in case exp returns zero
-  gsl_set_error_handler_off();
   ADRate = 1.0e-3 * (C1e / pow(Temp, 2. / 3.)) *
            gsl_sf_exp(-C2e / pow(Temp, 1. / 3.) - pow(Temp / cutoff_T, 2.)) *
            (1 + C3e * pow(Temp, 1. / 3.) + C4e * pow(Temp, 2. / 3.) +
             C5e * Temp + C6e * pow(Temp, 4. / 3.) + C7e * pow(Temp, 5. / 3.));
 
-  gsl_set_error_handler(NULL); // Turn error handler back on again
 
   /*cout << (C1e/pow(Temp,2./3.))*exp(-C2e/pow(Temp,1./3.)-
     pow(Temp/cutoff_T,2.)) << std::endl;
@@ -515,10 +515,9 @@ double Reaction::calcNonResonantIntegrated(double Temp, int j) {
   params.alpha[6] = Z0 * Z1;
   // alpha[1] = (int)writeIntegrand;
 
-  // Turn off the error handler
-  gsl_set_error_handler_off();
-
   gsl_integration_workspace *w = gsl_integration_workspace_alloc(1000);
+  if (!w)
+    throw std::bad_alloc();
   gsl_function F;
   // Can't use Integrand directly because GSL is shit
   F.function = &NonResonantIntegrandWrapper;
@@ -537,12 +536,9 @@ double Reaction::calcNonResonantIntegrated(double Temp, int j) {
       &result, // The result
       &error);
 
-  if (status != 0) {
-    std::cout << "ERROR: Problem integrating non-resonant input\n";
-    exit(EXIT_FAILURE);
-  }
-
-  gsl_set_error_handler(NULL);
+  gsl_integration_workspace_free(w);
+  if (status != GSL_SUCCESS || !std::isfinite(result))
+    throw std::runtime_error("Problem integrating non-resonant input");
 
   ADRate = result * (3.7318e10 / (sqrt(mue) * pow(Temp, 1.5)));
 
@@ -584,7 +580,6 @@ double Reaction::calcNonResonantIntegrated(double Temp, int j) {
     }
   }
 
-  gsl_integration_workspace_free(w);
   // ADRate = ADRate/(1.5399e11/pow(mue*Temp,1.5));
 
   //  integrandfile << "\n"  << std::endl;
@@ -624,13 +619,12 @@ double Reaction::NonResonantIntegrand(double x, void *params) {
 // astrophysical s-factor
 double Reaction::calcNonResonantTabulated(double Temp, int j) {
 
-  int writeIntegrand;
 
   //  std::cout << Temp << " " << j << "\n";
   double mue = M0 * M1 / (M0 + M1);
   //  double mu, sigma;
 
-  double ADRate;
+  double ADRate = 0.0;
 
   // Calculate the rate first and then sample at the end.
   double E_min = EMin;
@@ -643,40 +637,31 @@ double Reaction::calcNonResonantTabulated(double Temp, int j) {
   if (isZero(E_max))
     return 0.0;
 
-  // If the lowest energy grid point is greater than EMin, throw an error
-  if (SFactorE[j][0] > EMin) {
-    std::cout << "\nERROR: Your first non-resonant tabulated energy is greater "
-                 "than EMin!\n";
-    abort();
-  }
+  if (SFactorE[j].empty() || SFactorE[j].front() > EMin ||
+      E_max > SFactorE[j].back())
+    throw std::runtime_error(
+        "Non-resonant integration outside tabulated S-factor grid");
 
-  gsl_interp_accel *acc = gsl_interp_accel_alloc();
-  gsl_spline *Sspline = gsl_spline_alloc(gsl_interp_linear, SFactorE[j].size());
+  const std::unique_ptr<gsl_interp_accel, decltype(&gsl_interp_accel_free)> acc(
+      gsl_interp_accel_alloc(), &gsl_interp_accel_free);
+  const std::unique_ptr<gsl_spline, decltype(&gsl_spline_free)> spline(
+      gsl_spline_alloc(gsl_interp_linear, SFactorE[j].size()),
+      &gsl_spline_free);
+  if (!acc || !spline)
+    throw std::runtime_error(
+        "Unable to allocate non-resonant interpolation workspace");
 
   // Now integrate the S-factor for each sample
   for (int s = 0; s <= NSamples; s++) {
-    std::vector<double> SFac;
-    SFac.resize(SFactorE[j].size());
-
-    for (size_t k = 0; k < SFactorE[j].size(); k++) {
-      //			if(SFactordS[j][k] > 0){
-      SFac[k] =
-          SFactorS[j][k] * gsl_sf_exp(SScale_sample[j][s] * SFactordS[j][k]);
-      //} else {
-      // SFac[k] = SFactorS[j][k] * SScale_sample[j][s] * SFactordS[j][k];
-      //}
+    std::vector<double> SFac = SFactorS[j];
+    const bool writeIntegrand = s == NSamples;
+    if (!writeIntegrand) {
+      for (std::size_t k = 0; k < SFac.size(); ++k)
+        SFac[k] *= gsl_sf_exp(SScale_sample[j][s] * SFactordS[j][k]);
     }
-
-    writeIntegrand = 0;
-    // The very last one should be the "classical" result
-    if (s == NSamples) {
-      SFac = SFactorS[j];
-      writeIntegrand = 1;
-    }
-
-    // Create an interpolation routine
-    gsl_spline_init(Sspline, SFactorE[j].data(), SFac.data(),
-                    SFactorE[j].size());
+    if (gsl_spline_init(spline.get(), SFactorE[j].data(), SFac.data(),
+                        SFactorE[j].size()) != GSL_SUCCESS)
+      throw std::runtime_error("Invalid tabulated non-resonant S-factor grid");
 
     /*
       for(size_t i=0; i<SFactorE[j].size(); i++){
@@ -691,14 +676,18 @@ double Reaction::calcNonResonantTabulated(double Temp, int j) {
     // Define integration limits
     // double x = E_min, x1 = E_max;
 
-    // The array that needs to be passed to the integration function
-    struct my_f_params params = {
-        mue, Temp, (double)(Z0 * Z1), writeIntegrand, Sspline, acc, this};
-
-    // Turn off the error handler
-    gsl_set_error_handler_off();
+    // The parameters passed to the integration function
+    struct my_f_params params = {mue,
+                                 Temp,
+                                 (double)(Z0 * Z1),
+                                 writeIntegrand,
+                                 spline.get(),
+                                 acc.get(),
+                                 this};
 
     gsl_integration_workspace *w = gsl_integration_workspace_alloc(1000);
+    if (!w)
+      throw std::bad_alloc();
     gsl_function F;
     // Can't use Integrand directly because GSL is shit
     F.function = &NonResonantTabulatedWrapper;
@@ -718,24 +707,18 @@ double Reaction::calcNonResonantTabulated(double Temp, int j) {
                             &result, // The result
                             &error);
 
-    if (status != 0) {
-      std::cout << "ERROR: Problem integrating non-resonant input\n";
-      exit(EXIT_FAILURE);
-    }
-
-    gsl_set_error_handler(NULL);
+    gsl_integration_workspace_free(w);
+    if (status != GSL_SUCCESS || !std::isfinite(result))
+      throw std::runtime_error(
+          "Problem integrating tabulated non-resonant input");
 
     ADRate = result * (3.7318e10 / (sqrt(mue) * pow(Temp, 1.5)));
 
     if (s < NSamples)
       ARate[j][s] = ADRate;
 
-    gsl_integration_workspace_free(w);
     // ADRate = ADRate/(1.5399e11/pow(mue*Temp,1.5));
   }
-
-  gsl_spline_free(Sspline);
-  gsl_interp_accel_free(acc);
 
   integrandfile << std::endl;
 
@@ -756,7 +739,9 @@ double Reaction::NonResonantTabulatedIntegrand(double x, void *params) {
   //  std::cout << S << std::endl;
   //	if(T == 0.01)
   //		testfile << x << " ";
-  double Ssum = gsl_spline_eval(Sspline, x, facc);
+  double Ssum = 0.0;
+  if (gsl_spline_eval_e(Sspline, x, facc, &Ssum) != GSL_SUCCESS)
+    return std::numeric_limits<double>::quiet_NaN();
   //  std::cout << "Ssum = " << Ssum << std::endl;
 
   double eta = 0.989510 * Z0Z1 * sqrt(mue / x);
@@ -833,6 +818,7 @@ void Reaction::writeSamples() {
   std::cout << "Writing sample file. This may take a while...\n";
 
   std::ofstream samplefile;
+  samplefile.exceptions(std::ios::failbit | std::ios::badbit);
   samplefile.open("ParameterSamples.dat");
 
   // Each column corresponds to a parameter, rows are samples
@@ -885,6 +871,7 @@ void Reaction::writeSFactor(bool MCSamples = false) {
 
   // First open the S-Factor file
   std::ofstream sfactorfile;
+  sfactorfile.exceptions(std::ios::failbit | std::ios::badbit);
   sfactorfile.open("RatesMC.sfact");
 
   setupSFactorHeader(sfactorfile);
@@ -894,22 +881,24 @@ void Reaction::writeSFactor(bool MCSamples = false) {
   double thresh = std::max(0.0, -1 * Q);
   E_min = std::max(EMin, thresh);
 
-  gsl_interp_accel *acc0, *acc1;
-  gsl_spline *Sspline0, *Sspline1;
+  using Accel =
+      std::unique_ptr<gsl_interp_accel, decltype(&gsl_interp_accel_free)>;
+  using Spline = std::unique_ptr<gsl_spline, decltype(&gsl_spline_free)>;
+  Accel acc[] = {{nullptr, &gsl_interp_accel_free},
+                 {nullptr, &gsl_interp_accel_free}};
+  Spline spline[] = {{nullptr, &gsl_spline_free}, {nullptr, &gsl_spline_free}};
 
   if (bTabulatedNonResonant) {
-    // Create an interpolation routine
-    if (CutoffE[0] > 0) {
-      acc0 = gsl_interp_accel_alloc();
-      Sspline0 = gsl_spline_alloc(gsl_interp_linear, SFactorE[0].size());
-      gsl_spline_init(Sspline0, SFactorE[0].data(), SFactorS[0].data(),
-                      SFactorE[0].size());
-    }
-    if (CutoffE[1] > 0) {
-      acc1 = gsl_interp_accel_alloc();
-      Sspline1 = gsl_spline_alloc(gsl_interp_linear, SFactorE[1].size());
-      gsl_spline_init(Sspline1, SFactorE[1].data(), SFactorS[1].data(),
-                      SFactorE[1].size());
+    for (int j = 0; j < 2; ++j) {
+      if (CutoffE[j] <= 0)
+        continue;
+      acc[j].reset(gsl_interp_accel_alloc());
+      spline[j].reset(gsl_spline_alloc(gsl_interp_linear, SFactorE[j].size()));
+      if (!spline[j] || !acc[j] ||
+          gsl_spline_init(spline[j].get(), SFactorE[j].data(),
+                          SFactorS[j].data(),
+                          SFactorE[j].size()) != GSL_SUCCESS)
+        throw std::runtime_error("Invalid tabulated S-factor interpolation");
     }
     // Use the minimum tabulated energies to start the integration (so
     // we're not extrapolating)
@@ -929,12 +918,18 @@ void Reaction::writeSFactor(bool MCSamples = false) {
     if (bTabulatedNonResonant) {
       // Tabulated S-factor
       double Ssum = 0.0;
-      if (E < (CutoffE[0] / 1000.0))
-        Ssum = gsl_spline_eval(Sspline0, E, acc0);
+      if (E < CutoffE[0] / 1000.0 &&
+          gsl_spline_eval_e(spline[0].get(), E, acc[0].get(), &Ssum) !=
+              GSL_SUCCESS)
+        throw std::runtime_error(
+            "S-factor evaluation outside tabulated grid (part 1)");
       sfactorfile << Ssum << "   ";
       Ssum = 0.0;
-      if (E < (CutoffE[1] / 1000.0))
-        Ssum = gsl_spline_eval(Sspline1, E, acc1);
+      if (E < CutoffE[1] / 1000.0 &&
+          gsl_spline_eval_e(spline[1].get(), E, acc[1].get(), &Ssum) !=
+              GSL_SUCCESS)
+        throw std::runtime_error(
+            "S-factor evaluation outside tabulated grid (part 2)");
       sfactorfile << Ssum << "   ";
 
     } else {
@@ -980,6 +975,7 @@ void Reaction::writeSFactor(bool MCSamples = false) {
   if (MCSamples) {
     // Make another s-factor file to save the MC total S-factor curve
     std::ofstream mcsfactorfile;
+    mcsfactorfile.exceptions(std::ios::failbit | std::ios::badbit);
     mcsfactorfile.open("RatesMC.mcsfact");
 
     // Loop through energies on a defined grid. At each energy, find the
@@ -1027,6 +1023,7 @@ void Reaction::writeSFactor(bool MCSamples = false) {
 
       mcsfactorfile << "\n";
     }
+    mcsfactorfile.close();
   } // end if(MCSamples)
 }
 

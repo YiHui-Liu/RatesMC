@@ -90,7 +90,7 @@ public:
   // Getters
   std::string getName() { return Name; }
   double getsmallestdE() { return smallestdE; }
-  int getGamma_index() { return Gamma_index; }
+  int getGamma_index() const { return Gamma_index; }
   Resonance getLastResonance() { return Resonances.back(); }
   int getNResonances() { return Resonances.size(); }
 

@@ -26,7 +26,12 @@
 #include <iostream>
 #include <vector>
 
+#include <gsl/gsl_integration.h>
+
 class Reaction;
+namespace ratesmc {
+struct IntegrationDiagnostics;
+}
 
 static double defaultdinit[3] = {0.0, 0.0, 0.0};
 static int defaultiinit[3] = {0, 0, 0};
@@ -94,27 +99,28 @@ public:
 
   // Rate for a single narrow resonance
   double singleNarrow(double wg, double E, double T);
-  // Function to integrate a broad resonance
-  double NumericalRate(double T, double E, double G0, double G1, double G2,
-                       double erFrac0, double erFrac1, double erFrac2,
-                       bool writeIntegrand);
-  // The resonance integrand to be integrated in the function above
-  // extern "C" {
-  double Integrand(double x, void *params);
-  int rhs(double x, const double y[], double dydx[], void *params);
-  //}
-
   // print a summary of the resonance
   void print();
   void write();
 
 private:
+  struct IntegrationContext;
+  double NumericalRate(double T, double E, double G0, double G1, double G2,
+                       double erFrac0, double erFrac1, double erFrac2,
+                       bool writeIntegrand,
+                       gsl_integration_cquad_workspace *workspace,
+                       ratesmc::IntegrationDiagnostics &diagnostics) const;
+  double Integrand(double x, const IntegrationContext &context,
+                   bool useCquad) const;
+  static double integrandCallback(double x, void *params) noexcept;
+  static int odeCallback(double x, const double y[], double dydx[],
+                         void *params) noexcept;
+
   // Access to the reaction
   Reaction &Reac;
 
   // Resonance control and bookkeeping
   bool isBroad, isECorrelated, isWidthCorrelated, isUpperLimit;
-  bool ErrorFlag;
 
   // Resonance parameters
   int index;

@@ -27,6 +27,12 @@
 #include <memory>
 #include <vector>
 
+#include <gsl/gsl_integration.h>
+
+namespace ratesmc {
+struct IntegrationDiagnostics;
+}
+
 class Reaction;
 class Resonance;
 
@@ -67,16 +73,6 @@ public:
 
   double getSFactor(double E, int sign, int samp);
 
-  // Function to integrate a broad resonance
-  double NumericalRate(double T, double E_sample[2], double G_sample[2][3],
-                       double erFrac[2][3], double sign_sample,
-                       bool writeIntegrand);
-  // The resonance integrand to be integrated in the function above
-  // extern "C" {
-  double Integrand(double x, void *params);
-  int rhs(double x, const double y[], double dydx[], void *params);
-  //}
-
   void writeSamples(std::ofstream &samplefile, int s);
 
   // print a summary of the resonance
@@ -87,8 +83,16 @@ private:
   // Access to the reaction
   Reaction &Reac;
 
-  // Control and bookkeeping
-  bool ErrorFlag = false;
+  struct IntegrationContext;
+  double NumericalRate(double T, const double E_sample[2],
+                       const double G_sample[2][3], const double erFrac[2][3],
+                       double sign, bool writeIntegrand,
+                       gsl_integration_cquad_workspace *w,
+                       ratesmc::IntegrationDiagnostics &d) const;
+  double evaluateIntegrand(double x, IntegrationContext &ctx, bool ode) const;
+  static double integrandCallback(double x, void *params) noexcept;
+  static int rhsCallback(double x, const double y[], double dydx[],
+                         void *params) noexcept;
 
   std::unique_ptr<Resonance> Res[2];
 

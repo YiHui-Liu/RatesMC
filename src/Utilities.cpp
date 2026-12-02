@@ -42,6 +42,7 @@
 #include <gsl/gsl_vector.h>
 
 #include "AMEReader.h"
+#include "Integration.h"
 #include "Utilities.h"
 
 double EPS = 1.0e-5;
@@ -1096,6 +1097,8 @@ int ReadInputFile(std::string inputfilename, Reaction *R) {
   EMin = readDouble(infile) / 1000.;
 
   NSamples = readInt(infile);
+  if (NSamples <= 0)
+    throw std::runtime_error("Number of samples must be positive");
   NTemps = readInt(infile);
 
   // Only read correlations input if it exists
@@ -1220,15 +1223,11 @@ void logNormalize(double mean, double sd, double &mu, double &sigma) {
 //----------------------------------------------------------------------
 // Penetration factor calculation
 double PenFactor(double E, double L, double Mass0, double Mass1, int Charge0,
-                 int Charge1, double R) {
+                 int Charge1, double R, ratesmc::IntegrationDiagnostics *d) {
 
   //  std::cout << E << " " << L << " " << Mass0 << " " << Mass1 << " " <<
   //  Charge0
   //	    << " " << Charge1 << " " << R << "\n";
-
-  // Turn off the GSL error handler, which aborts the program
-  // if G or F go out of range.
-  gsl_set_error_handler_off();
 
   gsl_sf_result F, Fp, G, Gp;
   double exp_F, exp_G, P;
@@ -1242,21 +1241,25 @@ double PenFactor(double E, double L, double Mass0, double Mass1, int Charge0,
   int status = gsl_sf_coulomb_wave_FG_e(eta, rho, L, 0, &F, &Fp, &G, &Gp,
                                         &exp_F, &exp_G);
 
-  // Check to see if this failed. If it's out of range, set P=0,
-  // if not, print an error and exit
-  if (status) {
-    if (status == GSL_EOVRFLW) {
-      ErrorFlag = true;
-      PenZeroCount++;
-      return 0.0;
+  if (status == GSL_EOVRFLW) {
+    if (d) {
+      ++d->pen_zero;
     } else {
-      std::cout << "\nERROR: Something went wrong in coulomb wavefunction!"
-                << "\n\tGSL Error: " << gsl_strerror(status) << std::endl;
-      std::cout << "The Energy was " << E * 1e3 << " keV." << std::endl;
-      abort();
+      ErrorFlag = true;
+      ++PenZeroCount;
     }
+    return 0.0;
   }
-  gsl_set_error_handler(NULL);
+  if (status != GSL_SUCCESS) {
+    if (d) {
+      ratesmc::markCallbackFailure(*d, status, E);
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+    std::ostringstream message;
+    message << "Coulomb wavefunction failed at E=" << E
+            << " MeV: " << gsl_strerror(status);
+    throw std::runtime_error(message.str());
+  }
 
   // Just in case there is an overflow, multiply by exponential
   // (See GSL documentation for more info)
@@ -1323,6 +1326,19 @@ void writeOutputFileHeaders(Reaction *R) {
 }
 
 //----------------------------------------------------------------------
+void validateTotalRate(double rate, double T, int sample) {
+  if (std::isfinite(rate) && rate >= 0.0)
+    return;
+  std::ostringstream message;
+  message << "Invalid total rate at T9=" << T;
+  if (sample < 0)
+    message << " (classical)";
+  else
+    message << " sample=" << sample;
+  message << ": " << rate;
+  throw std::runtime_error(message.str());
+}
+
 void writeContributions(std::vector<std::vector<double>> Contributions,
                         double Temperature) {
 
@@ -1346,6 +1362,14 @@ void writeContributions(std::vector<std::vector<double>> Contributions,
         std::remove_if(std::begin(Contributions[j]), std::end(Contributions[j]),
                        [](const auto &value) { return isnan(value); }),
         std::end(Contributions[j]));
+
+    if (Contributions[j].empty()) {
+      const double missing = std::numeric_limits<double>::quiet_NaN();
+      LowCont.push_back(missing);
+      MedianCont.push_back(missing);
+      HighCont.push_back(missing);
+      continue;
+    }
 
     // Sort the Contributions for each resonance
     std::sort(Contributions[j].begin(), Contributions[j].end());
@@ -1392,17 +1416,12 @@ void writeContributions(std::vector<std::vector<double>> Contributions,
 // Write the rate to output and LaTeX file
 void writeRates(std::vector<double> Rates, double ARate, double Temperature) {
 
-  // If there are enough samples, calculate the mean, variance,
-  // log-mean and log-variance and bin the rates
-  // Turn off the gsl error handler in case we have a negative number here
-
   double MeanRate, RateMu, RateSigma, fu;
   // The 1- and 2-sigma high and low rates
   double Low2Rate, LowRate, MedianRate, HighRate, High2Rate;
   // Parentheses characters
   char Parenth[2] = {' ', ' '};
 
-  gsl_set_error_handler_off();
   std::vector<double> logRates;
   gsl_sf_result LogResult;
   if (NSamples > 2) {
@@ -1441,16 +1460,20 @@ void writeRates(std::vector<double> Rates, double ARate, double Temperature) {
   // Now, find the uncertainties. Before finding quantiles, need to sort
   std::sort(Rates.begin(), Rates.end());
   // Now convert the rates into a gsl vector
+  if (Rates.empty())
+    throw std::runtime_error("No rate samples for statistics");
   gsl_vector_const_view gsl_Rates =
-      gsl_vector_const_view_array(&Rates[0], Rates.size());
-  gsl_vector_const_view gsl_logRates =
-      gsl_vector_const_view_array(&logRates[0], logRates.size());
+      gsl_vector_const_view_array(Rates.data(), Rates.size());
 
   // Means and variances
   MeanRate = gsl_stats_mean(gsl_Rates.vector.data, 1, Rates.size());
-  RateMu = gsl_stats_mean(gsl_logRates.vector.data, 1, logRates.size());
+  RateMu = logRates.empty()
+               ? 0.0
+               : gsl_stats_mean(logRates.data(), 1, logRates.size());
   RateSigma =
-      sqrt(gsl_stats_variance(gsl_logRates.vector.data, 1, logRates.size()));
+      logRates.size() < 2
+          ? 0.0
+          : sqrt(gsl_stats_variance(logRates.data(), 1, logRates.size()));
   fu = gsl_sf_exp(RateSigma);
 
   // Uncertainties calculated from quantiles
@@ -1466,7 +1489,6 @@ void writeRates(std::vector<double> Rates, double ARate, double Temperature) {
                                                   Rates.size(), 0.975);
 
   // Turn off the gsl error handler in case we have a negative number here
-  gsl_set_error_handler_off();
   gsl_sf_result LogMean;
 
   int status = gsl_sf_log_e(MeanRate, &LogMean);
@@ -1504,7 +1526,7 @@ void writeRates(std::vector<double> Rates, double ARate, double Temperature) {
 
   // Check validity of lognormal. Only for more than 1 sample
   double AndDar_Asqrd = 0.0;
-  if (NSamples > 1) {
+  if (Rates.size() > 1 && RateSigma > 0.0) {
     AndDar_Asqrd = CalcAD(Rates, RateMu, RateSigma);
   } else {
     AndDar_Asqrd = 0.0;
@@ -1635,8 +1657,14 @@ void writeRateSamples(std::vector<double> RateSample, double Temp) {
   sampfile << "T9 = " << Temp << std::endl;
   sampfile << "Samples = " << RateSample.size() << std::endl;
 
+#ifdef RATESMC_TEST_HEXFLOAT
+  sampfile << std::hexfloat;
+#endif
   for (double rate : RateSample)
     sampfile << rate << "\n";
+#ifdef RATESMC_TEST_HEXFLOAT
+  sampfile << std::defaultfloat;
+#endif
 
   sampfile << std::endl;
   return;
@@ -1650,6 +1678,11 @@ void summarizeErrors(double Temp) {
     logfile << "\tNo Errors Occured!" << std::endl;
   } else {
 
+    if (PenZeroCount > 0) {
+      logfile << " Coulomb overflow, penetration returned zero " << PenZeroCount
+              << " times" << std::endl;
+      PenZeroCount = 0;
+    }
     if (SampledNegCount > 0) {
       logfile << " A positive resonance had a negative energy "
               << SampledNegCount << " times" << std::endl;
@@ -1677,6 +1710,7 @@ void summarizeErrors(double Temp) {
     }
     ErrorFlag = false;
   }
+  LogZeroCount = 0;
 
   logfile << "----------------------------------------\n";
 }

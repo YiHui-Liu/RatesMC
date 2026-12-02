@@ -100,15 +100,21 @@ void defineTemperatures();
 // mu and sigma
 void logNormalize(double exp, double sd, double &mu, double &sigma);
 
+namespace ratesmc {
+struct IntegrationDiagnostics;
+}
+
 // Penetration Factor calculation
 double PenFactor(double E, double L, double Mass0, double Mass1, int Charge0,
-                 int Charge1, double R);
+                 int Charge1, double R,
+                 ratesmc::IntegrationDiagnostics *d = nullptr);
 
 // Transpose a 2D double vector
 void transpose(std::vector<std::vector<double>> &b);
 
 // Write headers (reaction name, etc) into output files
 void writeOutputFileHeaders(Reaction *R);
+void validateTotalRate(double rate, double T, int sample);
 // Write the contributions of each resonance to file
 void writeContributions(std::vector<std::vector<double>> Contributions,
                         double Temperature);

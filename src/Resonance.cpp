@@ -26,6 +26,7 @@
  */
 #include "stdio.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -44,24 +45,12 @@
 #include <gsl/gsl_statistics.h>
 #include <math.h>
 
+#include "Integration.h"
 #include "Resonance.h"
 #include "Utilities.h"
 
 using std::cout;
 using std::endl;
-
-// Ugly-ass hack
-Resonance *ResonancePtr;
-double ResonanceIntegrandWrapper(double x, void *params) {
-  return ResonancePtr->Integrand(x, params);
-}
-// end ugly-ass hack
-// another ugly-ass hack
-int rhsWrapper(double x, const double y[], double dydt[], void *params_ptr) {
-  ResonancePtr->rhs(x, y, dydt, params_ptr);
-  return GSL_SUCCESS;
-}
-// end
 
 Resonance::Resonance(Reaction &R, int index, double E_cm, double dE_cm,
                      double wg, double dwg, double Jr, double G[3],
@@ -105,8 +94,6 @@ Resonance::Resonance(Reaction &R, int index, double E_cm, double dE_cm,
 
   //  this->R = 5;
   //  std::cout << "The Gamma_index is " << Reac.getGamma_index() << "\n";
-
-  //  ResonancePtr=this;
 
   // cout << "made a resonance" << endl;
 }
@@ -486,30 +473,22 @@ void Resonance::writeSamples(std::ofstream &samplefile, int s) {
 //----------------------------------------------------------------------
 // Function to numerically integrate broad resonances
 double Resonance::calcBroad(double T) {
+  ratesmc::runSampleBatch(
+      NSamples, "broad resonance", index, T, Rate_sample,
+      [this, T](int s, gsl_integration_cquad_workspace *workspace,
+                ratesmc::IntegrationDiagnostics &diagnostics) {
+        return NumericalRate(T, E_sample[s], G_sample[0][s], G_sample[1][s],
+                             G_sample[2][s], erFrac[0][s], erFrac[1][s],
+                             erFrac[2][s], false, workspace, diagnostics);
+      });
 
-  double classicalRate = 0.0; //, ARate;
-
-  // Calculate the rate samples
-  for (int s = 0; s < NSamples; s++) {
-
-    if (s % 10 == 0) {
-      // \r goes back to the beginning of the line.
-      std::cout << "\r" << 100 * s / NSamples << "% Complete for Resonance "
-                << index + 1 << std::flush;
-    }
-
-    // Calculate the single integrated rate sample
-    Rate_sample[s] = NumericalRate(T, E_sample[s], G_sample[0][s],
-                                   G_sample[1][s], G_sample[2][s], erFrac[0][s],
-                                   erFrac[1][s], erFrac[2][s], false);
-  }
-
-  // And the central value, which is the classical rate
-  // Write the integrand to a file
-  classicalRate = NumericalRate(T, E_cm, G[0], G[1], G[2], 1.0, 1.0, 1.0, true);
+  // Write the classical integrand only on the calling thread.
+  ratesmc::IntegrationDiagnostics diagnostics;
+  const double result = NumericalRate(T, E_cm, G[0], G[1], G[2], 1.0, 1.0, 1.0,
+                                      true, nullptr, diagnostics);
+  ratesmc::finishIntegration("broad resonance", index, T, -1, diagnostics);
   integrandfile << std::endl;
-
-  return classicalRate;
+  return result;
 }
 
 //----------------------------------------------------------------------
@@ -552,12 +531,15 @@ double Resonance::calcNarrow(double T) {
               G_sample[2][s] * erFrac[2][s])) *
             exp(-11.605 * E_sample[s] / T);
       } else {
-        ErrorFlag = true;
-        IntegratedCount++;
-
-        Rate_sample[s] = NumericalRate(
+        ratesmc::IntegrationDiagnostics diagnostics;
+        ++diagnostics.integrated_narrow;
+        const double result = NumericalRate(
             T, E_sample[s], G_sample[0][s], G_sample[1][s], G_sample[2][s],
-            erFrac[0][s], erFrac[1][s], erFrac[2][s], false);
+            erFrac[0][s], erFrac[1][s], erFrac[2][s], false, nullptr,
+            diagnostics);
+        ratesmc::finishIntegration("narrow resonance", index, T, s,
+                                   diagnostics);
+        Rate_sample[s] = result;
       }
     } // Loop over samples
   } // If wg is/not known
@@ -579,9 +561,8 @@ void Resonance::printRate() {
   double *Rate_Array = &Rate_sample[0];
 
   // If there are enough samples, calculate the mean, variance,
-  // log-mean and log-variance and bin the rates
-  // Turn off the gsl error handler in case we have a negative number here
-  gsl_set_error_handler_off();
+  // log-mean and log-variance and bin the rates. The GSL error handler
+  // is disabled at startup, so log-domain errors are returned as statuses.
   double lograte[NSamples];
   gsl_sf_result LogResult;
   if (NSamples > 2) {
@@ -614,544 +595,184 @@ double Resonance::singleNarrow(double wg, double E, double T) {
   return wg * exp(-11.605 * E / T);
 }
 
-//----------------------------------------------------------------------
-// This function gets called for each sample
-double Resonance::NumericalRate(double T, double E, double G0, double G1,
-                                double G2, double erFrac0, double erFrac1,
-                                double erFrac2, bool writeIntegrand) {
+struct Resonance::IntegrationContext {
+  const Resonance &resonance;
+  bool writeIntegrand;
+  double Pr, Pr_exit, Er, temperature, G0, G1, G2, threshold;
+  ratesmc::IntegrationDiagnostics &diagnostics;
+};
 
-  double ARate = 0.0;
+// Numerical kernel shared by Monte Carlo and classical integration.
+double Resonance::NumericalRate(
+    double T, double E, double G0, double G1, double G2, double erFrac0,
+    double erFrac1, double erFrac2, bool writeIntegrand,
+    gsl_integration_cquad_workspace *workspace,
+    ratesmc::IntegrationDiagnostics &diagnostics) const {
+  const double invalid = std::numeric_limits<double>::quiet_NaN();
+  double Pr = 0.0, Pr_exit = 0.0;
+  const int gammaIndex = Reac.getGamma_index();
 
-  double Pr(0.0), Pr_exit(0.0);
-
-  ResonancePtr = this;
-
-  // if reaction is endothermic, need to make minimum energy
-  // enough to ensure no integration over negative energies
+  // Keep integration above the reaction threshold. A spectator particle
+  // does not truncate the integration range.
   double E_min = EMin;
-
-  // if particle is in spectator channel, integration should
-  //  not be truncated
-  if (Reac.Qexit > Reac.Q && Reac.getGamma_index() == 2) {
+  if (Reac.Qexit > Reac.Q && gammaIndex == 2) {
     E_min += Reac.Qexit + Exf - Reac.Q;
   } else if (Reac.Q < 0.0) {
     E_min -= Reac.Q;
   }
+  const double E_max = 10.0;
 
-  double E_max = 10.0;
-
-  //	std::cout << "E_min = " << E_min << " E_max = " << E_max << std::endl;
-  //  ofstream evsr;
-  //  ofstream testhist;
-  //  testhist.open("integrands.dat");
-
-  // Scale the partial widths by the energy effect
   G0 *= erFrac0;
   G1 *= erFrac1;
   G2 *= erFrac2;
 
-  // IF we input E>0, but the sample is <0, we need to treat it as a
-  // subthreshold resonance. To do this, we need to convert
-  // G into C2S*Theta_sp
-  double thresh = std::max(0.0, -1 * Reac.Q);
-  // std::cout << "thresh = " << thresh << "\n";
-  if (E_cm > thresh && E < thresh) {
-    ErrorFlag = true;
-    SampledNegCount++;
-    G0 = mue * gsl_pow_2(R) * G0 /
-         (2.0 * 41.80161396 * PenFactor(E_cm, L[0], M0, M1, Z0, Z1, R));
-    //    std::cout << "Positive resonance went negative!\n";
-    //    std::cout << "E_cm = " << E_cm << "E_sample = " << E << "G[0] = " <<
-    //    G[0]
-    //              << " G_sample = " << G0 << std::endl;
-  } else if (E_cm < thresh && E > thresh) {
-    // or convert to real resonance if E>0.0
-    ErrorFlag = true;
-    SubSampledPosCount++;
-    G0 = G0 * 2.0 * 41.80161396 * PenFactor(E, L[0], M0, M1, Z0, Z1, R) /
-         (mue * gsl_pow_2(R));
-    //		std::cout << "Negative resonance went positive!\n";
-    //		std::cout << "E_cm = " << E_cm << "E_sample = " << E << "G[0] =
-    //" << G[0]
-    //							<< " G_sample = " << G0
-    //<< std::endl;
+  const double threshold = std::max(0.0, -1 * Reac.Q);
+  if (E_cm > threshold && E < threshold) {
+    // Convert the entrance width to C2S*Theta_sp below threshold.
+    ++diagnostics.sampled_neg;
+    const double penetration =
+        PenFactor(E_cm, L[0], M0, M1, Z0, Z1, R, &diagnostics);
+    if (diagnostics.callback_status != GSL_SUCCESS)
+      return invalid;
+    G0 = mue * gsl_pow_2(R) * G0 / (2.0 * 41.80161396 * penetration);
+  } else if (E_cm < threshold && E > threshold) {
+    ++diagnostics.subsampled_pos;
+    const double penetration =
+        PenFactor(E, L[0], M0, M1, Z0, Z1, R, &diagnostics);
+    if (diagnostics.callback_status != GSL_SUCCESS)
+      return invalid;
+    G0 = G0 * 2.0 * 41.80161396 * penetration / (mue * gsl_pow_2(R));
   }
 
-  //  The penetration factor at the resonance energy (the "true" PF)
-  if (E > thresh) {
-    Pr = PenFactor(E, L[0], M0, M1, Z0, Z1, R);
-    //    std::cout << "Pr = " << Pr << "\n";
+  if (E > threshold) {
+    Pr = PenFactor(E, L[0], M0, M1, Z0, Z1, R, &diagnostics);
+    if (diagnostics.callback_status != GSL_SUCCESS)
+      return invalid;
     if (isZero(Pr))
       return 0.0;
-  } else {
-    Pr = 0.0;
   }
-  // std::cout << "Pr = " << Pr << "\n";
 
-  // Calculate the exit particle energy, depends on if it is spectator
-  // if(NChannels[j]==3){
-  if (Reac.getGamma_index() == 2) {
-    // if exit particle is observed decay, take final excitation into account
+  if (gammaIndex == 2) {
+    // For the observed particle decay, account for the final excitation.
     Pr_exit = PenFactor(E + Reac.Q - Reac.Qexit - Exf, L[1], M0 + M1 - M2, M2,
-                        Z0 + Z1 - Z2, Z2, R_exit);
-    // cout << "Exit energy = " << E+Reac.Q-Reac.Qexit-Exf << endl;
-  } else if (Reac.getGamma_index() == 1 && NChannels == 3) {
-    // ignore spectator final excitation if it is spectator
+                        Z0 + Z1 - Z2, Z2, R_exit, &diagnostics);
+  } else if (gammaIndex == 1 && NChannels == 3) {
+    // Ignore the final excitation for the spectator channel.
     Pr_exit = PenFactor(E + Reac.Q - Reac.Qexit, L[2], M0 + M1 - M2, M2,
-                        Z0 + Z1 - Z2, Z2, R_exit);
-    // cout << "Exit energy = " << E+Reac.Q-Reac.Qexit << endl;
+                        Z0 + Z1 - Z2, Z2, R_exit, &diagnostics);
   }
+  if (diagnostics.callback_status != GSL_SUCCESS)
+    return invalid;
 
-  //--------------------------------------------------
-  // GSL Integration functions
-  double result, error;
-  size_t nevals;
-
-  // Define integration limits
-  // double x = E_min, x1 = E_max;
-  // double pole = E;
-
-  // The array that needs to be passed to the integration function
-  double alpha[9];
-  alpha[0] = (int)writeIntegrand;
-  alpha[1] = Pr;
-  alpha[2] = Pr_exit;
-  alpha[3] = E;
-  alpha[4] = T;
-  alpha[5] = G0;
-  alpha[6] = G1;
-  alpha[7] = G2;
-  alpha[8] = thresh;
-
-  // double gammaT = G0 + G1 + G2;
-
-  //  std::cout << "making integration workspace\n";
-  // alpha[0] = 1;
-
-  gsl_function F;
-  // Can't use Integrand directly because GSL is shit
-  F.function = &ResonanceIntegrandWrapper;
-  //  F.function = &Integrand;
-  F.params = &alpha;
-
-  /*
-    // Some integration methods that I had trouble with....
-    int status = gsl_integration_qags (&F,      // Function to be integrated
-    E_min,       // start
-    E,      // end
-    0,       // absolute error
-    1e-3,    // relative error
-    1000,    // max number of steps (cannot exceed size of
-    workspace w,       // workspace &result, // The result &error); ARate =
-    result; status = gsl_integration_qags (&F,      // Function to be integrated
-    E,       // start
-    E_max,      // end
-    0,       // absolute error
-    1e-3,    // relative error
-    1000,    // max number of steps (cannot exceed size of
-    workspace w,       // workspace &result, // The result &error); ARate +=
-    result;
-   */
-
-  /*
-    double pts[3];
-    pts[0] = E_min;
-    pts[1] = E;
-    pts[2] = E_max;
-
-  // If it's subthreshold
-  if(E < 0.0){npts
-  pts[1] = pts[0];
-  }
-   */
-
-  //  std::cout << "Integration pts = " ;
-  // for(int i=0; i<npts; i++) std::cout << pts[i] << " ";
-  // std::cout << std::endl;
-
-  // if(writeIntegrand)
-  //  std::cout << E_min << " " << gammaT << " " << E << " " << pts[2]-pts[1] <<
-  //  " " << E_max << "\n";
-
-  //        std::cout << E << "\n";
-
-  // Finally settles on cquad integration routine
-  // Turn off the error handler
-  gsl_error_handler_t *temp_handler;
-  temp_handler = gsl_set_error_handler_off();
-
-  gsl_integration_cquad_workspace *w =
-      gsl_integration_cquad_workspace_alloc(10000);
-  int status = gsl_integration_cquad(&F,      // Function to be integrated
-                                     E_min,   // Where known singularity is
-                                     E_max,   // number of singularities
-                                     1e-200,  // absolute error
-                                     1e-6,    // relative error
-                                     w,       // workspace
-                                     &result, // The result
-                                     &error, &nevals);
-  gsl_integration_cquad_workspace_free(w);
-
-  // status = -1;
-  //  If the integration errored, use the slower ODE method
-  if (status != 0) {
-    //	std::cout << "Integration error = " << gsl_strerror(status) << "\n";
-    // result = std::numeric_limits<double>::quiet_NaN();
-
-    // OK so the fast integration failed. Go back to the old method
-    const gsl_odeiv2_step_type *T = gsl_odeiv2_step_rkck;
-
-    // Set up the ODE solver
-    gsl_odeiv2_step *s = gsl_odeiv2_step_alloc(T, 1);
-    gsl_odeiv2_control *c = gsl_odeiv2_control_y_new(1e-100, 1.0e-6);
-    gsl_odeiv2_evolve *e = gsl_odeiv2_evolve_alloc(1);
-
-    // Function, Jacobian, Number of Dimensions, Parameters
-    gsl_odeiv2_system sys = {rhsWrapper, NULL, 1, &alpha};
-
-    // Integration limits
-    double x = E_min, x1 = E_max;
-    // stepsize
-    double h = 1.0e-10;
-    double hmin = 1.0e-12; // The minimum step size
-    // Value of the integrand. Starts at zero
-    double y[2] = {0.0, 0.0};
-    // Flag to take small steps
-    bool smallstep = false;
-
-    while (x < x1) {
-
-      // 2007-12-27
-      // If the step will bring it close to the Er, take small steps
-      if (x < E && (x + h) > (E - (3.0 * (G0 + G1 + G2))))
-        smallstep = true;
-
-      // Now make step small if it isn't already, can be fairly large because
-      // it starts on the resonance wing
-      if (smallstep && h > (G0 + G1 + G2)) {
-        h = (G0 + G1 + G2);
-      }
-
-      // Make the step...
-      // Note, the step size is determined by the error in the
-      //  cross section, so spectroscopic factors may look jumpy
-      int status = gsl_odeiv2_evolve_apply(e, c, s, &sys, &x, x1, &h, y);
-
-      // quit if there was an error
-      if (status != GSL_SUCCESS)
-        break;
-
-      // don't let h get too small
-      if (h < hmin)
-        h = hmin;
-
-      // reset small step flag
-      smallstep = false;
-      //     if(E < 0.05)testhist << x << "\t" << y[0] << endl;
-      // cout << h << "\t" << y[0] << endl;
-      // testhist << x << "\t" << y[0] << endl;
-    }
-
-    result = y[0];
-  }
-  gsl_set_error_handler(temp_handler);
-
-  // Some other attemps that I had trouble with...
-  /*
-    gsl_integration_workspace * w = gsl_integration_workspace_alloc(10000);
-    int status = gsl_integration_qagp (&F,      // Function to be integrated
-    pts,     // Where known singularity is
-    npts,       // number of singularities
-    1e-50,       // absolute error
-    1e-3,    // relative error
-    10000,    // max number of steps (cannot
-    exceed size of workspace w,       // workspace &result, // The result
-    &error); gsl_integration_workspace_free(w);
-   */
-  //} else {
-  /*
-    int status = gsl_integration_qawc (&F,      // Function to be integrated
-    E_min,
-    E_max,
-    E,
-    1e-50,       // absolute error
-    1e-3,    // relative error
-    10000,    // max number of steps (cannot
-    exceed size of workspace w,       // workspace &result, // The result
-    &error);
-    }
-   */
-  //  if (status) {
-  //  fprintf (stderr, "failed, gsl_errno=%d\n", status);
-  //}
-
-  /*
-    } else if (E<0.0) {
-
-  gsl_integration_workspace * w = gsl_integration_workspace_alloc(10000);
-
-  // Turn off the error handler
-  gsl_set_error_handler_off();
-
-  //    std::cout << E << "\n";
-
-  int status = gsl_integration_qag (&F,      // Function to be integrated
-  E_min,     // start
-  E_max,
-  1.0e-100,       // absolute error
-  1.0e-7,    // relative error
-  1000,
-  GSL_INTEG_GAUSS61,
-  w,
-  &result, // The result
-  &error);
-  //  if (status) {
-  //  fprintf (stderr, "failed, gsl_errno=%d\n", status);
-  //}
-  gsl_set_error_handler(NULL);
-
-  gsl_integration_workspace_free(w);
-
-
-} else {
-result = 0.0;
-}
-   */
-
-  // The integration result
-  ARate = result;
-
-  // If G0 or G1 were zero, sum is NAN, catch this!
-  if (isnan(ARate)) {
-    // ARate = 0.0;
-    ErrorFlag = true;
-    NANCount++;
-  }
-  if (isinf(ARate)) {
-    // Arate = 0.0;
-    ARate = std::numeric_limits<double>::quiet_NaN();
-    ErrorFlag = true;
-    InfCount++;
-  }
-
-  return ARate;
+  IntegrationContext context{*this, writeIntegrand, Pr, Pr_exit, E, T,
+                             G0, G1, G2, threshold, diagnostics};
+  gsl_function F{&Resonance::integrandCallback, &context};
+  gsl_odeiv2_system sys{&Resonance::odeCallback, nullptr, 1, &context};
+  const double totalWidth = G0 + G1 + G2;
+  return ratesmc::integrateRate(
+      F, sys, E_min, E_max, 1e-6, workspace, diagnostics,
+      [E, totalWidth](double x, double &h) {
+        // Limit a step that would approach the resonance from below.
+        if (x < E && (x + h) > (E - 3.0 * totalWidth) && h > totalWidth)
+          h = totalWidth;
+      });
 }
 
-// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-// Function to be integrated
-// extern "C" {
-double Resonance::Integrand(double x, void *params) {
+// Both callbacks use the same physical integrand. Only CQUAD uses a NaN at
+// the resonance point as a subdivision hint and emits classical trace data.
+double Resonance::Integrand(double x, const IntegrationContext &context,
+                            bool useCquad) const {
+  const double invalid = std::numeric_limits<double>::quiet_NaN();
+  auto &diagnostics = context.diagnostics;
+  if (diagnostics.callback_status != GSL_SUCCESS)
+    return invalid;
 
-  //  std::cout << "Integrand\n";
-
-  double *par = (double *)params;
-  int writeIntegrand = (int)par[0];
-  double Pr = (double)par[1];
-  double Pr_exit = (double)par[2];
-  double Er = (double)par[3];
-  double Temp = (double)par[4];
-  double G0 = (double)par[5];
-  double G1 = (double)par[6];
-  double G2 = (double)par[7];
-  double thresh = (double)par[8];
-
-  //  this->print();
-
-  //  std::cout << Pr << " " << Pr_exit << " " << Er << " "
-  //						<< Temp << " " << G0 << " " <<
-  // G1 << " " << G2 << " " << "\n";
-
-  // std::cout << "R = " << R << "\n";
-
+  const double Er = context.Er;
+  double G0 = context.G0;
+  const double G1 = context.G1, G2 = context.G2;
+  const int gammaIndex = Reac.getGamma_index();
   double Scale[3];
+  const double PEK = 6.56618216E-1 / mue;
+  const double P = PenFactor(x, L[0], M0, M1, Z0, Z1, R, &diagnostics);
+  if (diagnostics.callback_status != GSL_SUCCESS)
+    return invalid;
+  const double omega = (2. * Jr + 1.) / ((2. * J0 + 1.) * (2. * J1 + 1.));
 
-  // double mue = M0*M1/(M0+M1);
-  // double R = R0*(pow(M0,1./3.) + pow(M1,1./3.));
-  double PEK = 6.56618216E-1 / mue; // a correction factor
-  double P = PenFactor(x, L[0], M0, M1, Z0, Z1, R);
-  double P_exit, E_exit = 0.;
-  double omega = (2. * Jr + 1.) / ((2. * J0 + 1.) * (2. * J1 + 1.));
-
-  // cout << Jr << " " << J0 << " " << J1 << " " << mue << " " << R << " " <<
-  // PEK << " " << omega << "\n";
-
-  //	std::cout << P << " " << omega << "\n";
-
-  if (Er > thresh) {
-    Scale[0] = P / Pr;
+  if (Er > context.threshold) {
+    Scale[0] = P / context.Pr;
   } else {
     Scale[0] = 1.0;
     G0 = 2.0 * P * G0 * 41.80161396 / (mue * gsl_pow_2(R));
   }
-  // std::cout << "Scale[0] = " << Scale[0] << " E = " << x << " G0(E) = " << G0
-  // << "\n";
 
   for (int i = 1; i < 3; i++) {
-    if (G[i] > 0.0) {
-      if (i == Reac.getGamma_index()) {
-        //				std::cout << "Scale[1]: " <<
-        // Reac.Q+x-Exf << " " << Reac.Q+Er-Exf << " Er="
-        //									<<
-        // Er << " Q=" << Reac.Q << "\n";
-        if (i == 1)
-          Scale[i] =
-              pow((Reac.Q + x - Exf) / (Reac.Q + Er - Exf), (2. * L[i] + 1.0));
-        if (i == 2)
-          Scale[i] = pow((Reac.Q + x) / (Reac.Q + Er), (2. * L[i] + 1.0));
-      } else {
-        if (i == 1)
-          E_exit = Reac.Q + x - Reac.Qexit - Exf;
-        if (i == 2)
-          E_exit = Reac.Q + x - Reac.Qexit;
-        if (E_exit > 0.0) {
-          P_exit = PenFactor(E_exit, L[i], M0 + M1 - M2, M2, Z0 + Z1 - Z2, Z2,
-                             R_exit);
-          Scale[i] = P_exit / Pr_exit;
-        } else {
-          Scale[i] = 0.0;
-        }
-      }
+    if (!(G[i] > 0.0)) {
+      Scale[i] = 1.0;
+    } else if (i == gammaIndex) {
+      if (i == 1)
+        Scale[i] =
+            pow((Reac.Q + x - Exf) / (Reac.Q + Er - Exf), (2. * L[i] + 1.0));
+      else
+        Scale[i] = pow((Reac.Q + x) / (Reac.Q + Er), (2. * L[i] + 1.0));
     } else {
-      Scale[i] = 1;
+      const double E_exit =
+          i == 1 ? Reac.Q + x - Reac.Qexit - Exf : Reac.Q + x - Reac.Qexit;
+      if (E_exit > 0.0) {
+        const double P_exit = PenFactor(E_exit, L[i], M0 + M1 - M2, M2,
+                                        Z0 + Z1 - Z2, Z2, R_exit, &diagnostics);
+        if (diagnostics.callback_status != GSL_SUCCESS)
+          return invalid;
+        Scale[i] = P_exit / context.Pr_exit;
+      } else {
+        Scale[i] = 0.0;
+      }
     }
   }
 
-  double S1 = PEK * omega * Scale[0] * G0 * Scale[1] * G1;
-  double S2 = gsl_pow_2(Er - x) +
-              0.25 * gsl_pow_2(G0 * Scale[0] + G1 * Scale[1] + G2 * Scale[2]);
-  double S3 = exp(-11.605 * x / Temp);
+  const double S1 = PEK * omega * Scale[0] * G0 * Scale[1] * G1;
+  const double S2 = gsl_pow_2(Er - x) +
+      0.25 * gsl_pow_2(G0 * Scale[0] + G1 * Scale[1] + G2 * Scale[2]);
+  const double S3 = exp(-11.605 * x / context.temperature);
+  const bool singular =
+      useCquad && fabs(x - Er) <= std::numeric_limits<double>::epsilon() * Er;
+  const double integrand = singular ? invalid : S1 * S3 / S2;
+  if (!singular && !std::isfinite(integrand)) {
+    ratesmc::markCallbackFailure(diagnostics, GSL_EBADFUNC, x);
+    return invalid;
+  }
 
-  double integrand = S1 * S3 / S2; //*3.7318e10*(pow(mue,-0.5)*pow(Temp,-1.5));
-
-  double sfactor = (S1 / S2) * exp(0.989510 * Z0 * Z1 * sqrt(mue / x));
-
-  //	std::cout << x << " " << S1 << " " << S2 << " " << S3 << " " <<
-  // integrand << "\n"; 	std::cout << PEK << " " << Scale[0] << " " << G0
-  // << " "
-  //<< Scale[1] << " " << G1 << "\n";
-
-  //  if(integrand < 1.e-99)integrand=0.0;
-
-  //  std::cout << x << " " << integrand << "\n";
-
-  // cout << x << "\t" << dydx[0] << endl;
-
-  //  integrand = gsl_max(integrand,1e-300);
-  double diff = fabs(x - Er);
-  bool singular_point = (diff <= (std::numeric_limits<double>::epsilon() * Er));
-
-  if (singular_point)
-    integrand = std::numeric_limits<double>::quiet_NaN();
-
-  // Write the integrand to a file if requested
-  //	std::cout << writeIntegrand << " ";
-  if (writeIntegrand) {
+  if (useCquad && context.writeIntegrand) {
+    const double sfactor = (S1 / S2) * exp(0.989510 * Z0 * Z1 * sqrt(mue / x));
     integrandfile << std::scientific << std::setprecision(9) << x << " "
                   << integrand << " " << sfactor << " " << P << std::endl;
   }
-
-  // astrohpysical s-factor
-  // cout << x << "\t" << x*(S1/S2)/exp(-0.989534*Z0*Z1*sqrt(mue/x)) << endl;
-  // Numerator of x section
-  // cout << x << "\t" << Scale[0]*G0*Scale[1]*G1 << endl;
-  // Denominator of x-section
-  // cout << x << "\t" << S2 << "\t" << gsl_pow_2(Er-x) << endl;
-  // G0+G1 and G2 and G0+G1+G2
-  // cout << x << "\t" << G0*Scale[0]+G1*Scale[1] << "\t" << G2*Scale[2] << "\t"
-  // <<
-  //  G0*Scale[0]+G1*Scale[1]+G2*Scale[2] << endl;
-  // all
-  // cout << x << "\t" << x*(S1/S2)/exp(-0.989534*Z0*Z1*sqrt(mue/x)) << "\t" <<
-  // S2 <<
-  //  "\t" << G0*Scale[0]+G1*Scale[1] << "\t" << G2*Scale[2] << "\t" <<
-  //  G0*Scale[0]+G1*Scale[1]+G2*Scale[2] << endl;
-  // penetration factor for exit paritlce
-  //  cout << x << "\t" << P_exit << endl;
-  // std::cout << integrand << "\n";
-
   return integrand;
 }
 
-int Resonance::rhs(double x, const double y[], double dydx[], void *params) {
-
-  double *par = (double *)params;
-  double Pr = (double)par[1];
-  double Pr_exit = (double)par[2];
-  double Er = (double)par[3];
-  double Temp = (double)par[4];
-  double G0 = (double)par[5];
-  double G1 = (double)par[6];
-  double G2 = (double)par[7];
-  double thresh = (double)par[8];
-
-  //  this->print();
-
-  // std::cout << Pr << " " << Pr_exit << " " << Er << " "
-  //	    << Temp << " " << G0 << " " << G1 << " " << G2 << " " << "\n";
-
-  // std::cout << "R = " << R << "\n";
-
-  double Scale[3];
-
-  // double mue = M0*M1/(M0+M1);
-  //  double R = R0*(pow(M0,1./3.) + pow(M1,1./3.));
-  double PEK = 6.56618216E-1 / mue; // a correction factor
-  double P = PenFactor(x, L[0], M0, M1, Z0, Z1, R);
-  double P_exit, E_exit = 0.;
-  double omega = (2. * Jr + 1.) / ((2. * J0 + 1.) * (2. * J1 + 1.));
-
-  // cout << Jr << " " << J0 << " " << J1 << " " << mue << " " << R << " " <<
-  // PEK << " " << omega << "\n";
-
-  // std::cout << P << " " << omega << "\n";
-
-  if (Er > thresh) {
-    Scale[0] = P / Pr;
-  } else {
-    Scale[0] = 1.0;
-    G0 = 2.0 * P * G0 * 41.80161396 / (mue * gsl_pow_2(R));
+double Resonance::integrandCallback(double x, void *params) noexcept {
+  const auto &context = *static_cast<const IntegrationContext *>(params);
+  try {
+    return context.resonance.Integrand(x, context, true);
+  } catch (...) {
+    ratesmc::markCallbackFailure(context.diagnostics, GSL_EFAILED, x);
+    return std::numeric_limits<double>::quiet_NaN();
   }
-  // std::cout << "Scale[0] = " << Scale[0] << " E = " << x << " G0(E) = " << G0
-  // << "\n";
-
-  for (int i = 1; i < 3; i++) {
-    if (G[i] > 0.0) {
-      if (i == Reac.getGamma_index()) {
-        if (i == 1)
-          Scale[i] =
-              pow((Reac.Q + x - Exf) / (Reac.Q + Er - Exf), (2. * L[i] + 1.0));
-        if (i == 2)
-          Scale[i] = pow((Reac.Q + x) / (Reac.Q + Er), (2. * L[i] + 1.0));
-      } else {
-        if (i == 1)
-          E_exit = Reac.Q + x - Reac.Qexit - Exf;
-        if (i == 2)
-          E_exit = Reac.Q + x - Reac.Qexit;
-        if (E_exit > 0.0) {
-          P_exit = PenFactor(E_exit, L[i], M0 + M1 - M2, M2, Z0 + Z1 - Z2, Z2,
-                             R_exit);
-          Scale[i] = P_exit / Pr_exit;
-        } else {
-          Scale[i] = 0.0;
-        }
-      }
-    } else {
-      Scale[i] = 1;
-    }
-  }
-
-  double S1 = PEK * omega * Scale[0] * G0 * Scale[1] * G1;
-  double S2 = gsl_pow_2(Er - x) +
-              0.25 * gsl_pow_2(G0 * Scale[0] + G1 * Scale[1] + G2 * Scale[2]);
-  double S3 = exp(-11.605 * x / Temp);
-
-  double integrand = S1 * S3 / S2; //*3.7318e10*(pow(mue,-0.5)*pow(Temp,-1.5));
-
-  dydx[0] = integrand;
-
-  return GSL_SUCCESS;
 }
-//}
+
+int Resonance::odeCallback(double x, const double[], double dydx[],
+                           void *params) noexcept {
+  const auto &context = *static_cast<const IntegrationContext *>(params);
+  try {
+    const double value = context.resonance.Integrand(x, context, false);
+    if (context.diagnostics.callback_status != GSL_SUCCESS)
+      return context.diagnostics.callback_status;
+    dydx[0] = value;
+    return GSL_SUCCESS;
+  } catch (...) {
+    ratesmc::markCallbackFailure(context.diagnostics, GSL_EFAILED, x);
+    return context.diagnostics.callback_status;
+  }
+}
 
 //----------------------------------------------------------------------
 double Resonance::getSFactor(double E, int samp) {
