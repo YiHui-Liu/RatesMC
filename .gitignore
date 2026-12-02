@@ -32,3 +32,7 @@ deploy
 /.cache/
 /Training/ltximg/
 /Training/_minted-RatesMCTraining/
+
+# RatesMC completion marker and atomic write temporary
+RatesMC.status
+RatesMC.status.tmp
